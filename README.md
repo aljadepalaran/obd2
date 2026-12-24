@@ -6,17 +6,19 @@ An iPhone and iPad app that shows live engine data from an ELM327 Bluetooth OBD2
 
 > **Status:** reply decoding is covered by tests, but the app has not yet been tested with a real scanner or car.
 
-## Readings
+## Screens
 
-- Revs
-- Speed
-- Coolant temperature
-- Throttle position
-- Engine load
+- **Dashboard:** cards with dials for revs, speed and coolant, plus the other main readings.
+- **Sections:** the icons at the side open engine, air intake, fuel, throttle, temperatures, oxygen and emissions, and vehicle data.
+- **Minimised view:** the arrows button at the top right hides the navigation and shows large speed and rev dials, fuel rate, mass air flow, coolant and throttle. The same button brings the navigation back.
+
+Without a scanner connected, every gauge shows moving demo data and the connection button says **Demo**. It says **Live** when the readings come from the car.
 
 Readings the car doesn't offer show "Not supported". Speed and temperature units follow the device's region settings.
 
 The app only requests standard OBD2 live data (service 01), which is read-only. It doesn't read airbag/SRS, ABS or service light data, and it can't clear codes.
+
+The redline (6,500 rpm) and normal coolant band (80–105°C) are set for a 2014 Mazda 3 2.0 petrol in `OBD2/PID.swift`. The coolant band is a general guide, not a manufacturer specification.
 
 ## Requirements
 
@@ -37,7 +39,7 @@ The simulator has no Bluetooth, so connecting to a scanner needs a real device.
 Set it up while parked, and don't operate it while driving.
 
 1. Plug the scanner into the car and turn the ignition on.
-2. Open the app and allow Bluetooth access.
+2. Open the app, tap **Demo · Connect** and allow Bluetooth access.
 3. Choose your scanner. Likely OBD2 scanners are listed first, but you can pick any device.
 4. Wait for the live data. Detecting the car's protocol can take up to 30 seconds.
 
@@ -51,14 +53,16 @@ Set it up while parked, and don't operate it while driving.
 
 ## How it works
 
-ELM327 scanners have no standard Bluetooth profile. After you choose a device, the app tries its notify/write characteristic pairs until one answers a reset command with the ELM327 `>` prompt. It then lets the scanner detect the car's protocol, asks which readings are supported and polls those.
+ELM327 scanners have no standard Bluetooth profile. After you choose a device, the app tries its notify/write characteristic pairs until one answers a reset command with the ELM327 `>` prompt. It then lets the scanner detect the car's protocol, asks which readings are supported and polls the ones on screen.
 
 | File | Purpose |
 | --- | --- |
 | `OBD2/OBDScanner.swift` | Bluetooth scanning, connection and polling |
-| `OBD2/PID.swift` | OBD2 commands and reply decoding |
-| `OBD2/ContentView.swift` | Device picker and dashboard |
-| `OBD2Tests/PIDTests.swift` | Decoding tests |
+| `OBD2/PID.swift` | Sections, OBD2 commands, reply decoding and units |
+| `OBD2/Gauges.swift` | Dials and bars |
+| `OBD2/ContentView.swift` | Navigation, dashboard and minimised view |
+| `OBD2/ConnectionView.swift` | Scanner picker and connection controls |
+| `OBD2Tests/PIDTests.swift` | Decoding, section and demo data tests |
 
 ## Tests
 

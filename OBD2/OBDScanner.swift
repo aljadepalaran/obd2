@@ -6,6 +6,7 @@ struct Device: Identifiable {
     let name: String?
     let looksLikeOBD: Bool
     var id: UUID { peripheral.identifier }
+    var displayName: String { name ?? "Unnamed (\(id.uuidString.prefix(8)))" }
 }
 
 enum OBDError: LocalizedError {
@@ -32,15 +33,22 @@ final class OBDScanner: NSObject {
     private(set) var phase = Phase.picking
     private(set) var bluetooth = CBManagerState.unknown
     private(set) var devices: [Device] = []
-    private(set) var supported: Set<PID> = []
+    private(set) var deviceName = ""
+    /// Demo data covers every reading until a car is connected.
+    private(set) var supported = Set(PID.allCases)
     private(set) var readings: [PID: Double] = [:]
+    /// Only what is on screen is polled, which keeps the needles responsive.
+    var visible: [PID] = [] {
+        didSet { readings = readings.filter { visible.contains($0.key) } }
+    }
     var errorMessage: String?
 
     // No Bluetooth standard exists for ELM327, but most adapters use one of these serial services.
     private static let usualServices = ["FFF0", "FFE0", "18F0", "E7810A71-73AE-499D-8C15-FAA9AEF0C3F2"].map { CBUUID(string: $0) }
     private static let usualNames = ["OBD", "ELM", "VLINK", "V-LINK", "VGATE", "VEEPEAK", "LELINK", "CARISTA", "KONNWEI"]
 
-    @ObservationIgnored private var central: CBCentralManager!
+    @ObservationIgnored private var central: CBCentralManager?
+    @ObservationIgnored private var wantsScan = false
     @ObservationIgnored private var session: Task<Void, Never>?
     @ObservationIgnored private var pending: CheckedContinuation<String, Error>?
     @ObservationIgnored private var buffer = ""
@@ -50,23 +58,45 @@ final class OBDScanner: NSObject {
 
     override init() {
         super.init()
-        central = CBCentralManager(delegate: self, queue: .main)
+        Task {
+            while true {
+                if phase != .live {
+                    let now = Date.timeIntervalSinceReferenceDate
+                    for pid in visible { readings[pid] = pid.demoValue(at: now) }
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
     }
 
-    func scan() {
-        guard central.state == .poweredOn else { return }
+    func startScan() {
+        wantsScan = true
+        // Created on first use, so the Bluetooth permission prompt waits until it is needed.
+        guard let central else {
+            central = CBCentralManager(delegate: self, queue: .main)
+            return
+        }
+        guard central.state == .poweredOn, phase == .picking else { return }
         devices = []
         central.stopScan()
         central.scanForPeripherals(withServices: nil)
     }
 
+    func stopScan() {
+        wantsScan = false
+        errorMessage = nil
+        if central?.state == .poweredOn { central?.stopScan() }
+    }
+
     func connect(to device: Device) {
-        guard phase == .picking else { return }
+        guard phase == .picking, let central else { return }
         central.stopScan()
+        errorMessage = nil
+        deviceName = device.displayName
         phase = .connecting("Connecting…")
         session = Task {
             do {
-                try await run(device.peripheral)
+                try await run(device.peripheral, central)
             } catch is CancellationError {
             } catch {
                 errorMessage = error.localizedDescription
@@ -74,8 +104,9 @@ final class OBDScanner: NSObject {
             central.cancelPeripheralConnection(device.peripheral)
             peripheral = nil
             readings = [:]
+            supported = Set(PID.allCases)
             phase = .picking
-            scan()
+            if wantsScan { startScan() }
         }
     }
 
@@ -86,7 +117,7 @@ final class OBDScanner: NSObject {
 
     // MARK: - Session
 
-    private func run(_ peripheral: CBPeripheral) async throws {
+    private func run(_ peripheral: CBPeripheral, _ central: CBCentralManager) async throws {
         self.peripheral = peripheral
         peripheral.delegate = self
         try await request(timeout: 15) { central.connect(peripheral) }
@@ -97,13 +128,28 @@ final class OBDScanner: NSObject {
         phase = .connecting("Talking to the car…")
         // Echo, linefeeds, spaces and headers off, then auto-detect the car's protocol.
         for command in ["ATE0", "ATL0", "ATS0", "ATH0", "ATSP0"] { _ = try await send(command) }
-        supported = PID.supported(in: try await send(PID.supportedCommand, timeout: 30))
-        guard !supported.isEmpty else { throw OBDError.noCar }
+        var ids: Set<UInt8> = []
+        // Each mask's last bit says whether the next block of 32 exists.
+        for base: UInt8 in [0x00, 0x20, 0x40, 0x60] where base == 0 || ids.contains(base) {
+            let reply = try await send(String(format: "01%02X", base), timeout: base == 0 ? 30 : 10)
+            ids.formUnion(PID.supportedIDs(in: reply, base: base))
+        }
+        guard !ids.isEmpty else { throw OBDError.noCar }
 
+        supported = Set(PID.allCases.filter { ids.contains($0.rawValue) })
+        readings = [:]
         phase = .live
+        var turn = 0
         while true {
-            for pid in PID.allCases where supported.contains(pid) {
-                readings[pid] = pid.value(from: try await send(pid.command))
+            let wanted = visible.filter(supported.contains)
+            let slow = wanted.filter { !$0.isFast }
+            let batch = wanted.filter(\.isFast) + (slow.isEmpty ? [] : [slow[turn % slow.count]])
+            turn += 1
+            if batch.isEmpty { try await Task.sleep(for: .milliseconds(250)) }
+            for pid in batch {
+                let value = pid.value(from: try await send(pid.command))
+                // The user may have changed page while waiting.
+                if visible.contains(pid) { readings[pid] = value }
             }
         }
     }
@@ -181,7 +227,7 @@ extension OBDScanner: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bluetooth = central.state
         if central.state == .poweredOn {
-            if phase == .picking { scan() }
+            if wantsScan { startScan() }
         } else {
             devices = []
             finish(.failure(OBDError.disconnected))

@@ -2,124 +2,170 @@ import SwiftUI
 
 struct ContentView: View {
     @Bindable var scanner: OBDScanner
+    @State private var section = Section.dashboard
+    @State private var minimised = false
+    @State private var showConnection = false
+
+    private static let minimisedPIDs: [PID] = [.speed, .rpm, .fuelRate, .maf, .coolant, .throttle]
 
     var body: some View {
-        NavigationStack {
-            switch scanner.phase {
-            case .picking:
-                DevicePicker(scanner: scanner)
-            case .connecting(let step):
-                VStack(spacing: 24) {
-                    ProgressView(step)
-                    Button("Cancel", action: scanner.disconnect)
+        Group {
+            if minimised {
+                VStack(spacing: 8) {
+                    HStack {
+                        connectionButton
+                        Spacer()
+                        viewButton("Exit minimised view", "arrow.up.left.and.arrow.down.right")
+                    }
+                    MinimisedView(reading: reading)
                 }
-            case .live:
-                Dashboard(supported: scanner.supported, readings: scanner.readings)
-                    .toolbar { Button("Disconnect", action: scanner.disconnect) }
+                .padding()
+            } else {
+                HStack(spacing: 0) {
+                    navigation
+                    Divider().ignoresSafeArea()
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text(section.title).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.6)
+                            Spacer()
+                            connectionButton
+                            viewButton("Minimised view", "arrow.down.right.and.arrow.up.left")
+                        }
+                        .padding()
+                        SectionPage(section: section, reading: reading).id(section)
+                    }
+                }
             }
+        }
+        .background(Color(.systemGroupedBackground))
+        .statusBarHidden(minimised)
+        .onChange(of: minimised ? Self.minimisedPIDs : section.pids, initial: true) { _, pids in
+            scanner.visible = pids
         }
         .onChange(of: scanner.phase) { _, phase in
             // Keep the screen on while it is being used as a dashboard.
             UIApplication.shared.isIdleTimerDisabled = phase == .live
+            if phase == .live { showConnection = false }
         }
-        .alert("Couldn't read the scanner", isPresented: Binding(
-            get: { scanner.errorMessage != nil },
+        .sheet(isPresented: $showConnection) { ConnectionView(scanner: scanner) }
+        // While the sheet is open it shows the error itself.
+        .alert("Scanner disconnected", isPresented: Binding(
+            get: { scanner.errorMessage != nil && !showConnection },
             set: { if !$0 { scanner.errorMessage = nil } }
         )) {} message: {
-            Text(scanner.errorMessage ?? "")
+            Text((scanner.errorMessage ?? "") + " The gauges are now showing demo data.")
         }
     }
-}
 
-struct DevicePicker: View {
-    let scanner: OBDScanner
-
-    var body: some View {
-        List {
-            switch scanner.bluetooth {
-            case .poweredOn, .unknown, .resetting:
-                section("Likely OBD2 scanners", scanner.devices.filter(\.looksLikeOBD))
-                section("Other devices", scanner.devices.filter { !$0.looksLikeOBD && $0.name != nil })
-                section("Unnamed devices", scanner.devices.filter { !$0.looksLikeOBD && $0.name == nil })
-                Section {
-                    HStack(spacing: 12) {
-                        ProgressView()
-                        Text("Searching…")
-                    }
-                } footer: {
-                    Text("Plug the scanner in and turn the ignition on. If it never appears, close other OBD apps. It may also be a Bluetooth Classic model, which iOS doesn't let apps use: you need one sold as Bluetooth LE or iPhone compatible.")
-                }
-            case .unauthorized:
-                Text("Allow Bluetooth for this app in Settings > Privacy & Security > Bluetooth.")
-            case .poweredOff:
-                Text("Turn on Bluetooth to find your scanner.")
-            default:
-                Text("This device doesn't support Bluetooth LE.")
-            }
-        }
-        .navigationTitle("Choose your scanner")
-        .refreshable { scanner.scan() }
+    private func reading(_ pid: PID) -> Reading {
+        Reading(pid: pid, value: scanner.readings[pid], supported: scanner.supported.contains(pid))
     }
 
-    @ViewBuilder
-    private func section(_ title: String, _ devices: [Device]) -> some View {
-        if !devices.isEmpty {
-            Section(title) {
-                ForEach(devices) { device in
-                    Button(device.name ?? "Unnamed (\(device.id.uuidString.prefix(8)))") { scanner.connect(to: device) }
-                }
-            }
-        }
-    }
-}
-
-struct Dashboard: View {
-    let supported: Set<PID>
-    let readings: [PID: Double]
-
-    var body: some View {
+    private var navigation: some View {
         ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 16)], spacing: 16) {
-                ForEach(PID.allCases, id: \.self) { pid in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(pid.title)
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                        Text(text(for: pid))
-                            .font(.system(size: 56, weight: .semibold, design: .rounded).monospacedDigit())
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.4)
+            VStack(spacing: 8) {
+                ForEach(Section.allCases, id: \.self) { item in
+                    Button { section = item } label: {
+                        Image(systemName: item.icon)
+                            .font(.title3)
+                            .frame(width: 48, height: 48)
+                            .foregroundStyle(item == section ? Color.white : .secondary)
+                            .background(item == section ? Color.teal : .clear, in: .rect(cornerRadius: 12))
+                            .contentShape(.rect)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(20)
-                    .background(.fill.tertiary, in: .rect(cornerRadius: 20))
-                    .accessibilityElement(children: .combine)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.title)
+                    .accessibilityAddTraits(item == section ? .isSelected : [])
                 }
             }
-            .padding()
+            .padding(8)
         }
-        .navigationTitle("Live data")
+        .scrollIndicators(.hidden)
+        .frame(width: 64)
     }
 
-    private func text(for pid: PID) -> String {
-        guard supported.contains(pid) else { return "Not supported" }
-        guard let value = readings[pid] else { return "–" }
-        let whole = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0))
-        // Speed and temperature follow the region's units (mph or km/h, °F or °C).
-        return switch pid {
-        case .rpm: value.formatted(whole) + " rpm"
-        case .speed: Measurement(value: value, unit: UnitSpeed.kilometersPerHour)
-            .formatted(.measurement(width: .abbreviated, usage: .general, numberFormatStyle: whole))
-        case .coolant: Measurement(value: value, unit: UnitTemperature.celsius)
-            .formatted(.measurement(width: .abbreviated, usage: .general, numberFormatStyle: whole))
-        case .throttle, .load: value.formatted(whole) + "%"
+    private var connectionButton: some View {
+        Button { showConnection = true } label: {
+            switch scanner.phase {
+            case .picking: Label("Demo · Connect", systemImage: "antenna.radiowaves.left.and.right.slash")
+            case .connecting: Label("Demo · Connecting", systemImage: "antenna.radiowaves.left.and.right")
+            case .live: Label("Live", systemImage: "antenna.radiowaves.left.and.right")
+            }
+        }
+        .font(.subheadline.weight(.semibold))
+        .fixedSize()
+        .buttonStyle(.bordered)
+        .tint(scanner.phase == .live ? .green : .orange)
+        .accessibilityHint("Manages the scanner connection")
+    }
+
+    private func viewButton(_ label: String, _ icon: String) -> some View {
+        Button { minimised.toggle() } label: { Image(systemName: icon).frame(minHeight: 22) }
+            .buttonStyle(.bordered)
+            .accessibilityLabel(label)
+    }
+}
+
+private struct SectionPage: View {
+    let section: Section
+    let reading: (PID) -> Reading
+
+    private static let dials: [PID] = [.rpm, .speed, .coolant]
+
+    var body: some View {
+        let dials = section.pids.filter(Self.dials.contains)
+        ScrollView {
+            VStack(spacing: 16) {
+                if !dials.isEmpty {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 420), spacing: 16)], spacing: 16) {
+                        ForEach(dials, id: \.self) { pid in
+                            VStack(spacing: 0) {
+                                Dial(reading: reading(pid))
+                                Text(reading(pid).note ?? " ").font(.caption).foregroundStyle(.secondary)
+                            }
+                            .card()
+                        }
+                    }
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 16)], spacing: 16) {
+                    ForEach(section.pids.filter { !Self.dials.contains($0) }, id: \.self) { pid in
+                        Bar(reading: reading(pid)).card()
+                    }
+                }
+            }
+            .padding([.horizontal, .bottom])
         }
     }
 }
 
-#Preview {
-    NavigationStack {
-        Dashboard(supported: [.rpm, .speed, .coolant, .throttle],
-                  readings: [.rpm: 2150, .speed: 64, .coolant: 90, .throttle: 23])
+private struct MinimisedView: View {
+    let reading: (PID) -> Reading
+
+    var body: some View {
+        GeometryReader { geometry in
+            let wide = geometry.size.width >= 600
+            let readouts = Group {
+                Dial(reading: reading(.fuelRate), hand: false)
+                Dial(reading: reading(.maf), hand: false)
+            }
+            VStack(spacing: 16) {
+                Spacer(minLength: 0)
+                HStack(spacing: 16) {
+                    Dial(reading: reading(.speed))
+                    if wide {
+                        VStack(spacing: 16) { readouts }.frame(width: geometry.size.width * 0.22)
+                    }
+                    Dial(reading: reading(.rpm))
+                }
+                // A narrow portrait phone has no room between the dials.
+                if !wide { HStack(spacing: 16) { readouts }.frame(maxWidth: 280) }
+                Spacer(minLength: 0)
+                let bars = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 32)) : AnyLayout(VStackLayout(spacing: 16))
+                bars {
+                    Bar(reading: reading(.coolant))
+                    Bar(reading: reading(.throttle))
+                }
+            }
+        }
     }
 }
